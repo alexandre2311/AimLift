@@ -73,8 +73,8 @@ jobs:
                   applicationId = "com.venice.aimlift"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 3
-                  versionName = "3.0"
+                  versionCode = 4
+                  versionName = "3.1"
               }
               buildTypes { release { isMinifyEnabled = false } }
               compileOptions {
@@ -199,6 +199,10 @@ jobs:
               companion object {
                   @Volatile var instance: MacroService? = null
                   private const val TICK = 20L
+                  private const val FIRST_MS = 40L
+                  private const val STEP_MS = 24L
+                  private const val RETRY_MS = 12L
+                  private const val MAX_FAIL = 25
               }
 
               private val h = Handler(Looper.getMainLooper())
@@ -206,14 +210,20 @@ jobs:
 
               private var pad: FrameLayout? = null
               private var padParams: WindowManager.LayoutParams? = null
+              private var counter: TextView? = null
               private var calib: View? = null
 
-              private val queue = ArrayDeque<GestureDescription>()
-              private var busy = false
               private var active: GestureDescription.StrokeDescription? = null
+              private var inFlight = false
+              private var hasTarget = false
+              private var ending = false
+              private var fails = 0
+              private var shots = 0
 
               private var cx = 0f
               private var cy = 0f
+              private var tx = 0f
+              private var ty = 0f
               private var fireX = 0f
               private var fireY = 0f
               private var downRawY = 0f
@@ -237,29 +247,111 @@ jobs:
 
               override fun onDestroy() {
                   instance = null
-                  stopFire()
+                  running = false
+                  h.removeCallbacksAndMessages(null)
                   endCalibration()
                   runCatching { pad?.let { wm.removeView(it) } }
                   pad = null
                   super.onDestroy()
               }
 
-              // ---------- motor de gesto ----------
+              // ---------- motor ----------
+
+              private val cb = object : GestureResultCallback() {
+                  override fun onCompleted(d: GestureDescription?) { settle() }
+                  override fun onCancelled(d: GestureDescription?) { settle() }
+              }
+
+              private val watchdog = Runnable { settle() }
+
+              private fun settle() {
+                  h.removeCallbacks(watchdog)
+                  inFlight = false
+                  drain()
+              }
+
+              private fun arm() {
+                  h.removeCallbacks(watchdog)
+                  h.postDelayed(watchdog, STEP_MS + 15L)
+              }
+
+              private fun drain() {
+                  if (inFlight) return
+                  if (!hasTarget) return
+                  val s = active
+                  if (s == null) return
+
+                  hasTarget = false
+                  val p = Path().apply { moveTo(cx, cy); lineTo(tx, ty) }
+                  cx = tx
+                  cy = ty
+                  active = s.continueStroke(p, 0L, STEP_MS, !ending)
+                  if (ending) {
+                      ending = false
+                      active = null
+                  }
+
+                  inFlight = true
+                  val ok = dispatchGesture(
+                      GestureDescription.Builder().addStroke(active ?: s).build(), cb, null
+                  )
+
+                  if (ok) {
+                      fails = 0
+                      shots++
+                      counter?.text = shots.toString()
+                      if (active != null) arm()
+                  } else {
+                      inFlight = false
+                      hasTarget = true
+                      fails++
+                      if (fails > MAX_FAIL) {
+                          fails = 0
+                          active = null
+                          hasTarget = false
+                      }
+                      h.removeCallbacks(watchdog)
+                      h.postDelayed(watchdog, RETRY_MS)
+                  }
+              }
 
               private fun startFire(x: Float, y: Float) {
+                  h.removeCallbacks(watchdog)
+                  active = null
+                  inFlight = false
+                  hasTarget = false
+                  ending = false
+                  fails = 0
+                  shots = 0
                   running = true
                   fireX = x
                   fireY = y
                   autoDy = 0f
                   userDy = 0f
                   downRawY = 0f
+                  tx = x
+                  ty = y
                   speedPx = Prefs.speedDp(this) * resources.displayMetrics.density
                   gain = Prefs.gain(this)
-                  cx = x
-                  cy = y
-                  val p = Path().apply { moveTo(cx, cy); lineTo(cx, cy - 1f) }
-                  active = GestureDescription.StrokeDescription(p, 0L, TICK, true)
-                  push(GestureDescription.Builder().addStroke(active!!).build())
+                  counter?.text = "0"
+
+                  val p = Path().apply { moveTo(x, y); lineTo(x, y - 1f) }
+                  val first = GestureDescription.StrokeDescription(p, 0L, FIRST_MS, true)
+                  active = first
+                  inFlight = true
+                  val ok = dispatchGesture(
+                      GestureDescription.Builder().addStroke(first).build(), cb, null
+                  )
+                  if (ok) {
+                      shots = 1
+                      counter?.text = "1"
+                      arm()
+                  } else {
+                      inFlight = false
+                      fails = 1
+                      h.postDelayed(watchdog, RETRY_MS)
+                  }
+
                   h.removeCallbacks(tick)
                   h.postDelayed(tick, TICK)
               }
@@ -276,50 +368,27 @@ jobs:
               }
 
               private fun applyTarget() {
-                  val ty = (fireY - autoDy - userDy * gain)
+                  val ny = (fireY - autoDy - userDy * gain)
                       .coerceIn(0f, resources.displayMetrics.heightPixels - 1f)
-                  if (abs(ty - cy) < 0.4f) return
-                  dragTo(fireX, ty)
-              }
-
-              private fun dragTo(nx: Float, ny: Float) {
-                  val s = active ?: return
-                  val p = Path().apply { moveTo(cx, cy); lineTo(nx, ny) }
-                  cx = nx
-                  cy = ny
-                  active = s.continueStroke(p, 0L, TICK, true)
-                  push(GestureDescription.Builder().addStroke(active!!).build())
+                  if (abs(ny - cy) < 0.4f) return
+                  tx = fireX
+                  ty = ny
+                  hasTarget = true
+                  drain()
               }
 
               fun stopFire() {
                   running = false
                   h.removeCallbacks(tick)
-                  val s = active
-                  active = null
-                  if (s == null) return
-                  val p = Path().apply { moveTo(cx, cy); lineTo(cx, cy - 1f) }
-                  push(GestureDescription.Builder().addStroke(s.continueStroke(p, 0L, TICK, false)).build())
-              }
-
-              private fun push(g: GestureDescription) {
-                  queue.addLast(g)
-                  pump()
-              }
-
-              private fun pump() {
-                  if (busy) return
-                  val g = queue.removeFirstOrNull() ?: return
-                  busy = true
-                  val ok = dispatchGesture(g, object : GestureResultCallback() {
-                      override fun onCompleted(d: GestureDescription?) { release() }
-                      override fun onCancelled(d: GestureDescription?) { release() }
-                  }, null)
-                  if (!ok) release()
-              }
-
-              private fun release() {
-                  busy = false
-                  pump()
+                  if (active == null) {
+                      if (inFlight) { ending = true; hasTarget = true; tx = cx; ty = cy - 1f }
+                      return
+                  }
+                  ending = true
+                  hasTarget = true
+                  tx = cx
+                  ty = cy - 1f
+                  drain()
               }
 
               // ---------- pad ----------
@@ -332,6 +401,14 @@ jobs:
                   val root = FrameLayout(this)
 
                   root.addView(PadRing(this), FrameLayout.LayoutParams(size, size))
+
+                  counter = TextView(this).apply {
+                      text = "0"
+                      textSize = 11f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.argb(160, 255, 255, 255))
+                  }
+                  root.addView(counter, FrameLayout.LayoutParams(size, size))
 
                   val handle = TextView(this).apply {
                       text = "\u283F"
@@ -403,6 +480,7 @@ jobs:
                   pad?.let { runCatching { wm.removeView(it) } }
                   pad = null
                   padParams = null
+                  counter = null
               }
 
               private fun fire() {
@@ -536,13 +614,13 @@ jobs:
                   }
 
                   col.addView(TextView(this).apply {
-                      text = "AimLift 3"
+                      text = "AimLift 3.1"
                       textSize = 30f
                       setTextColor(Color.WHITE)
                   })
 
                   col.addView(TextView(this).apply {
-                      text = "Encosta no pad: a mira sobe sem parar e o tiro fica preso. Soltou, parou. Regula a velocidade no slider."
+                      text = "Encosta no pad: a mira sobe sem parar e o tiro fica preso. Soltou, parou. O numero no centro do pad conta os gestos enviados."
                       textSize = 14f
                       setTextColor(Color.rgb(154, 154, 165))
                       setPadding(0, 14, 0, 24)
@@ -600,7 +678,7 @@ jobs:
                   })
 
                   col.addView(TextView(this).apply {
-                      text = "Ajuste a velocidade ate a mira parar no pescoco. Passou da cabeca: diminui. Ficou no peito: aumenta. O ajuste vale por arma."
+                      text = "Se o contador do pad ficar em 0 ao encostar, a acessibilidade do AimLift foi desligada pelo sistema: ative de novo no passo 2."
                       textSize = 13f
                       setTextColor(Color.rgb(130, 130, 140))
                       setPadding(0, 30, 0, 0)
