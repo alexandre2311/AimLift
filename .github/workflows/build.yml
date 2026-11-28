@@ -73,8 +73,8 @@ jobs:
                   applicationId = "com.venice.aimlift"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 2
-                  versionName = "2.0"
+                  versionCode = 3
+                  versionName = "3.0"
               }
               buildTypes { release { isMinifyEnabled = false } }
               compileOptions {
@@ -118,7 +118,7 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
               <string name="app_name">AimLift</string>
-              <string name="acc_desc">Injeta um toque preso no botao de tiro e sobe a mira. O arrasto do dedo tambem e repassado.</string>
+              <string name="acc_desc">Segura o disparo e sobe a mira enquanto o dedo estiver no pad.</string>
           </resources>
           EOF
 
@@ -152,11 +152,8 @@ jobs:
               fun profile(c: Context) = sp(c).getInt("profile", 1)
               fun setProfile(c: Context, v: Int) = sp(c).edit().putInt("profile", v).apply()
 
-              fun liftDp(c: Context) = sp(c).getInt("lift_" + profile(c), defaultLift(profile(c)))
-              fun setLift(c: Context, v: Int) = sp(c).edit().putInt("lift_" + profile(c), v).apply()
-
-              fun riseMs(c: Context) = sp(c).getInt("rise_" + profile(c), defaultRise(profile(c)))
-              fun setRise(c: Context, v: Int) = sp(c).edit().putInt("rise_" + profile(c), v).apply()
+              fun speedDp(c: Context) = sp(c).getInt("speed_" + profile(c), defaultSpeed(profile(c)))
+              fun setSpeed(c: Context, v: Int) = sp(c).edit().putInt("speed_" + profile(c), v).apply()
 
               fun gain(c: Context) = sp(c).getInt("gain", 100) / 100f
               fun setGain(c: Context, v: Int) = sp(c).edit().putInt("gain", v).apply()
@@ -170,8 +167,7 @@ jobs:
               fun enabled(c: Context) = sp(c).getBoolean("enabled", false)
               fun setEnabled(c: Context, v: Boolean) = sp(c).edit().putBoolean("enabled", v).apply()
 
-              fun defaultLift(p: Int) = when (p) { 0 -> 100; 2 -> 30; else -> 60 }
-              fun defaultRise(p: Int) = when (p) { 0 -> 210; 2 -> 340; else -> 270 }
+              fun defaultSpeed(p: Int) = when (p) { 0 -> 320; 2 -> 120; else -> 200 }
           }
           EOF
 
@@ -223,8 +219,7 @@ jobs:
               private var downRawY = 0f
               private var autoDy = 0f
               private var userDy = 0f
-              private var liftPx = 0f
-              private var riseMs = 270L
+              private var speedPx = 0f
               private var gain = 1f
               private var running = false
 
@@ -258,8 +253,7 @@ jobs:
                   autoDy = 0f
                   userDy = 0f
                   downRawY = 0f
-                  liftPx = Prefs.liftDp(this) * resources.displayMetrics.density
-                  riseMs = Prefs.riseMs(this).toLong().coerceAtLeast(60L)
+                  speedPx = Prefs.speedDp(this) * resources.displayMetrics.density
                   gain = Prefs.gain(this)
                   cx = x
                   cy = y
@@ -273,8 +267,8 @@ jobs:
               private val tick = object : Runnable {
                   override fun run() {
                       if (!running) return
-                      if (autoDy < liftPx) {
-                          autoDy = min(autoDy + liftPx * TICK / riseMs, liftPx)
+                      if (autoDy < fireY) {
+                          autoDy = min(autoDy + speedPx * TICK / 1000f, fireY)
                           applyTarget()
                       }
                       h.postDelayed(this, TICK)
@@ -284,7 +278,7 @@ jobs:
               private fun applyTarget() {
                   val ty = (fireY - autoDy - userDy * gain)
                       .coerceIn(0f, resources.displayMetrics.heightPixels - 1f)
-                  if (abs(ty - cy) < 0.5f) return
+                  if (abs(ty - cy) < 0.4f) return
                   dragTo(fireX, ty)
               }
 
@@ -371,6 +365,7 @@ jobs:
                           }
                           MotionEvent.ACTION_MOVE -> {
                               userDy = e.rawY - downRawY
+                              if (running) applyTarget()
                           }
                           MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> stopFire()
                       }
@@ -541,13 +536,13 @@ jobs:
                   }
 
                   col.addView(TextView(this).apply {
-                      text = "AimLift 2"
+                      text = "AimLift 3"
                       textSize = 30f
                       setTextColor(Color.WHITE)
                   })
 
                   col.addView(TextView(this).apply {
-                      text = "Encosta no pad e a mira sobe sozinha com o tiro preso. Arraste no pad para corrigir a mira."
+                      text = "Encosta no pad: a mira sobe sem parar e o tiro fica preso. Soltou, parou. Regula a velocidade no slider."
                       textSize = 14f
                       setTextColor(Color.rgb(154, 154, 165))
                       setPadding(0, 14, 0, 24)
@@ -575,7 +570,7 @@ jobs:
                       if (s == null) {
                           Toast.makeText(this, "Ative a acessibilidade primeiro", Toast.LENGTH_LONG).show()
                       } else {
-                          Toast.makeText(this, "Abra o jogo e toque no centro do disparar", Toast.LENGTH_LONG).show()
+                          Toast.makeText(this, "Toque no centro do disparar", Toast.LENGTH_LONG).show()
                           s.startCalibration()
                       }
                   })
@@ -587,18 +582,15 @@ jobs:
                   }
                   col.addView(prof)
 
-                  col.addView(slider("Altura do puxao", 5, 200, Prefs.liftDp(this)) {
-                      Prefs.setLift(this, it)
-                  })
-                  col.addView(slider("Tempo para subir (ms)", 80, 600, Prefs.riseMs(this)) {
-                      Prefs.setRise(this, it)
+                  col.addView(slider("Velocidade da subida", 20, 700, Prefs.speedDp(this)) {
+                      Prefs.setSpeed(this, it)
                   })
                   col.addView(slider("Ganho do arrasto (%)", 40, 200, (Prefs.gain(this) * 100).toInt()) {
                       Prefs.setGain(this, it)
                   })
                   col.addView(slider("Tamanho do pad", 70, 180, Prefs.sizeDp(this)) {
                       Prefs.setSize(this, it)
-                      if (MacroService.instance?.let { Prefs.enabled(this) } == true) restartPad()
+                      if (Prefs.enabled(this)) restartPad()
                   })
 
                   col.addView(action("INICIAR PAD") { start() })
@@ -608,7 +600,7 @@ jobs:
                   })
 
                   col.addView(TextView(this).apply {
-                      text = "Ajuste a altura no treinamento ate a mira parar no pesco\u00e7o. Se passar da cabeca, diminua. Se ficar no peito, aumente."
+                      text = "Ajuste a velocidade ate a mira parar no pescoco. Passou da cabeca: diminui. Ficou no peito: aumenta. O ajuste vale por arma."
                       textSize = 13f
                       setTextColor(Color.rgb(130, 130, 140))
                       setPadding(0, 30, 0, 0)
