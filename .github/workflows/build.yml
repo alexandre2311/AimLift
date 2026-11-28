@@ -73,8 +73,8 @@ jobs:
                   applicationId = "com.venice.aimlift"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "2.0"
               }
               buildTypes { release { isMinifyEnabled = false } }
               compileOptions {
@@ -89,9 +89,6 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <application
                   android:allowBackup="true"
                   android:label="AimLift"
@@ -113,14 +110,6 @@ jobs:
                           android:name="android.accessibilityservice"
                           android:resource="@xml/accessibility_service_config" />
                   </service>
-                  <service
-                      android:name=".OverlayService"
-                      android:exported="false"
-                      android:foregroundServiceType="specialUse">
-                      <property
-                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                          android:value="floating_macro_button" />
-                  </service>
               </application>
           </manifest>
           EOF
@@ -129,7 +118,7 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
               <string name="app_name">AimLift</string>
-              <string name="acc_desc">Injeta o gesto de subir a mira quando o botao flutuante e pressionado.</string>
+              <string name="acc_desc">Injeta um toque preso no botao de tiro e sobe a mira. O arrasto do dedo tambem e repassado.</string>
           </resources>
           EOF
 
@@ -152,25 +141,37 @@ jobs:
           object Prefs {
               private fun sp(c: Context) = c.getSharedPreferences("aimlift", Context.MODE_PRIVATE)
 
-              fun lift(c: Context) = sp(c).getInt("lift", 90)
-              fun setLift(c: Context, v: Int) = sp(c).edit().putInt("lift", v).apply()
+              fun padX(c: Context) = sp(c).getInt("padX", 240)
+              fun padY(c: Context) = sp(c).getInt("padY", 1500)
+              fun setPad(c: Context, x: Int, y: Int) =
+                  sp(c).edit().putInt("padX", x).putInt("padY", y).apply()
 
-              fun duration(c: Context) = sp(c).getInt("duration", 90)
-              fun setDuration(c: Context, v: Int) = sp(c).edit().putInt("duration", v).apply()
-
-              fun size(c: Context) = sp(c).getInt("size", 72)
+              fun sizeDp(c: Context) = sp(c).getInt("size", 120)
               fun setSize(c: Context, v: Int) = sp(c).edit().putInt("size", v).apply()
 
-              fun hold(c: Context) = sp(c).getBoolean("hold", false)
-              fun setHold(c: Context, v: Boolean) = sp(c).edit().putBoolean("hold", v).apply()
+              fun profile(c: Context) = sp(c).getInt("profile", 1)
+              fun setProfile(c: Context, v: Int) = sp(c).edit().putInt("profile", v).apply()
 
-              fun interval(c: Context) = sp(c).getInt("interval", 130)
-              fun setInterval(c: Context, v: Int) = sp(c).edit().putInt("interval", v).apply()
+              fun liftDp(c: Context) = sp(c).getInt("lift_" + profile(c), defaultLift(profile(c)))
+              fun setLift(c: Context, v: Int) = sp(c).edit().putInt("lift_" + profile(c), v).apply()
 
-              fun x(c: Context) = sp(c).getInt("x", 380)
-              fun y(c: Context) = sp(c).getInt("y", 640)
-              fun setPos(c: Context, x: Int, y: Int) =
-                  sp(c).edit().putInt("x", x).putInt("y", y).apply()
+              fun riseMs(c: Context) = sp(c).getInt("rise_" + profile(c), defaultRise(profile(c)))
+              fun setRise(c: Context, v: Int) = sp(c).edit().putInt("rise_" + profile(c), v).apply()
+
+              fun gain(c: Context) = sp(c).getInt("gain", 100) / 100f
+              fun setGain(c: Context, v: Int) = sp(c).edit().putInt("gain", v).apply()
+
+              fun fireX(c: Context) = sp(c).getInt("fireX", -1)
+              fun fireY(c: Context) = sp(c).getInt("fireY", -1)
+              fun setFire(c: Context, x: Int, y: Int) =
+                  sp(c).edit().putInt("fireX", x).putInt("fireY", y).apply()
+              fun calibrated(c: Context) = fireX(c) >= 0 && fireY(c) >= 0
+
+              fun enabled(c: Context) = sp(c).getBoolean("enabled", false)
+              fun setEnabled(c: Context, v: Boolean) = sp(c).edit().putBoolean("enabled", v).apply()
+
+              fun defaultLift(p: Int) = when (p) { 0 -> 100; 2 -> 30; else -> 60 }
+              fun defaultRise(p: Int) = when (p) { 0 -> 210; 2 -> 340; else -> 270 }
           }
           EOF
 
@@ -178,21 +179,62 @@ jobs:
           package com.venice.aimlift
 
           import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.AccessibilityService.GestureResultCallback
           import android.accessibilityservice.GestureDescription
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
           import android.graphics.Path
+          import android.graphics.PixelFormat
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
           import android.view.accessibility.AccessibilityEvent
+          import android.widget.FrameLayout
+          import android.widget.TextView
+          import kotlin.math.abs
+          import kotlin.math.min
 
           class MacroService : AccessibilityService() {
 
               companion object {
                   @Volatile var instance: MacroService? = null
-                  @Volatile var liftPx = 90f
-                  @Volatile var durationMs = 90L
+                  private const val TICK = 20L
               }
+
+              private val h = Handler(Looper.getMainLooper())
+              private lateinit var wm: WindowManager
+
+              private var pad: FrameLayout? = null
+              private var padParams: WindowManager.LayoutParams? = null
+              private var calib: View? = null
+
+              private val queue = ArrayDeque<GestureDescription>()
+              private var busy = false
+              private var active: GestureDescription.StrokeDescription? = null
+
+              private var cx = 0f
+              private var cy = 0f
+              private var fireX = 0f
+              private var fireY = 0f
+              private var downRawY = 0f
+              private var autoDy = 0f
+              private var userDy = 0f
+              private var liftPx = 0f
+              private var riseMs = 270L
+              private var gain = 1f
+              private var running = false
+
+              private fun dp(v: Float) = (v * resources.displayMetrics.density).toInt()
 
               override fun onServiceConnected() {
                   super.onServiceConnected()
                   instance = this
+                  wm = getSystemService(WindowManager::class.java)
+                  if (Prefs.enabled(this)) showPad()
               }
 
               override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -200,205 +242,267 @@ jobs:
 
               override fun onDestroy() {
                   instance = null
+                  stopFire()
+                  endCalibration()
+                  runCatching { pad?.let { wm.removeView(it) } }
+                  pad = null
                   super.onDestroy()
               }
 
-              fun fireAndLift(x: Float, y: Float) {
-                  val path = Path().apply {
-                      moveTo(x, y)
-                      lineTo(x, y - liftPx)
-                  }
-                  val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
-                  val gesture = GestureDescription.Builder().addStroke(stroke).build()
-                  dispatchGesture(gesture, null, null)
-              }
-          }
-          EOF
+              // ---------- motor de gesto ----------
 
-          cat > app/src/main/java/com/venice/aimlift/OverlayService.kt <<'EOF'
-          package com.venice.aimlift
-
-          import android.app.Notification
-          import android.app.NotificationChannel
-          import android.app.NotificationManager
-          import android.app.PendingIntent
-          import android.app.Service
-          import android.content.Context
-          import android.content.Intent
-          import android.graphics.Color
-          import android.graphics.PixelFormat
-          import android.graphics.drawable.GradientDrawable
-          import android.os.Build
-          import android.os.Handler
-          import android.os.IBinder
-          import android.os.Looper
-          import android.os.SystemClock
-          import android.view.Gravity
-          import android.view.MotionEvent
-          import android.view.WindowManager
-          import android.widget.TextView
-
-          class OverlayService : Service() {
-
-              companion object {
-                  private const val CH_ID = "aimlift"
-                  @Volatile var isRunning = false
+              private fun startFire(x: Float, y: Float) {
+                  running = true
+                  fireX = x
+                  fireY = y
+                  autoDy = 0f
+                  userDy = 0f
+                  downRawY = 0f
+                  liftPx = Prefs.liftDp(this) * resources.displayMetrics.density
+                  riseMs = Prefs.riseMs(this).toLong().coerceAtLeast(60L)
+                  gain = Prefs.gain(this)
+                  cx = x
+                  cy = y
+                  val p = Path().apply { moveTo(cx, cy); lineTo(cx, cy - 1f) }
+                  active = GestureDescription.StrokeDescription(p, 0L, TICK, true)
+                  push(GestureDescription.Builder().addStroke(active!!).build())
+                  h.removeCallbacks(tick)
+                  h.postDelayed(tick, TICK)
               }
 
-              private lateinit var wm: WindowManager
-              private lateinit var button: TextView
-              private lateinit var params: WindowManager.LayoutParams
-              private val handler = Handler(Looper.getMainLooper())
-              private var repeater: Runnable? = null
-              private var downAt = 0L
-              private var downX = 0f
-              private var downY = 0f
-              private var winX = 0
-              private var winY = 0
-              private var moved = false
-
-              override fun onBind(intent: Intent?): IBinder? = null
-
-              private fun dp(v: Float) = (v * resources.displayMetrics.density).toInt()
-
-              override fun onCreate() {
-                  super.onCreate()
-                  isRunning = true
-                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-                  notification()
-                  build()
-              }
-
-              override fun onDestroy() {
-                  isRunning = false
-                  repeater?.let { handler.removeCallbacks(it) }
-                  runCatching { wm.removeView(button) }
-                  super.onDestroy()
-              }
-
-              private fun build() {
-                  val size = dp(Prefs.size(this).toFloat())
-
-                  button = TextView(this).apply {
-                      text = "\u2191"
-                      textSize = 22f
-                      setTextColor(Color.WHITE)
-                      gravity = Gravity.CENTER
-                      background = GradientDrawable().apply {
-                          shape = GradientDrawable.OVAL
-                          setColor(0x59FF3B30)
-                          setStroke(dp(1.5f), 0xCCFFFFFF.toInt())
+              private val tick = object : Runnable {
+                  override fun run() {
+                      if (!running) return
+                      if (autoDy < liftPx) {
+                          autoDy = min(autoDy + liftPx * TICK / riseMs, liftPx)
+                          applyTarget()
                       }
+                      h.postDelayed(this, TICK)
                   }
+              }
 
-                  params = WindowManager.LayoutParams(
+              private fun applyTarget() {
+                  val ty = (fireY - autoDy - userDy * gain)
+                      .coerceIn(0f, resources.displayMetrics.heightPixels - 1f)
+                  if (abs(ty - cy) < 0.5f) return
+                  dragTo(fireX, ty)
+              }
+
+              private fun dragTo(nx: Float, ny: Float) {
+                  val s = active ?: return
+                  val p = Path().apply { moveTo(cx, cy); lineTo(nx, ny) }
+                  cx = nx
+                  cy = ny
+                  active = s.continueStroke(p, 0L, TICK, true)
+                  push(GestureDescription.Builder().addStroke(active!!).build())
+              }
+
+              fun stopFire() {
+                  running = false
+                  h.removeCallbacks(tick)
+                  val s = active
+                  active = null
+                  if (s == null) return
+                  val p = Path().apply { moveTo(cx, cy); lineTo(cx, cy - 1f) }
+                  push(GestureDescription.Builder().addStroke(s.continueStroke(p, 0L, TICK, false)).build())
+              }
+
+              private fun push(g: GestureDescription) {
+                  queue.addLast(g)
+                  pump()
+              }
+
+              private fun pump() {
+                  if (busy) return
+                  val g = queue.removeFirstOrNull() ?: return
+                  busy = true
+                  val ok = dispatchGesture(g, object : GestureResultCallback() {
+                      override fun onCompleted(d: GestureDescription?) { release() }
+                      override fun onCancelled(d: GestureDescription?) { release() }
+                  }, null)
+                  if (!ok) release()
+              }
+
+              private fun release() {
+                  busy = false
+                  pump()
+              }
+
+              // ---------- pad ----------
+
+              fun showPad() {
+                  if (pad != null) return
+                  Prefs.setEnabled(this, true)
+
+                  val size = dp(Prefs.sizeDp(this).toFloat())
+                  val root = FrameLayout(this)
+
+                  root.addView(PadRing(this), FrameLayout.LayoutParams(size, size))
+
+                  val handle = TextView(this).apply {
+                      text = "\u283F"
+                      textSize = 13f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.argb(230, 255, 255, 255))
+                      setBackgroundColor(Color.argb(90, 0, 0, 0))
+                  }
+                  val hs = dp(28f)
+                  root.addView(handle, FrameLayout.LayoutParams(hs, hs, Gravity.END or Gravity.TOP))
+
+                  val p = WindowManager.LayoutParams(
                       size, size,
-                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                       WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                           WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                           WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                       PixelFormat.TRANSLUCENT
                   ).apply {
                       gravity = Gravity.TOP or Gravity.START
-                      x = Prefs.x(this@OverlayService)
-                      y = Prefs.y(this@OverlayService)
+                      x = Prefs.padX(this@MacroService)
+                      y = Prefs.padY(this@MacroService)
                   }
 
-                  wm.addView(button, params)
-                  button.setOnTouchListener { _, e -> touch(e) }
-              }
-
-              private fun touch(e: MotionEvent): Boolean {
-                  when (e.actionMasked) {
-                      MotionEvent.ACTION_DOWN -> {
-                          downAt = SystemClock.uptimeMillis()
-                          downX = e.rawX
-                          downY = e.rawY
-                          winX = params.x
-                          winY = params.y
-                          moved = false
-                          shot()
-                          if (Prefs.hold(this)) startRepeat()
-                          button.animate().scaleX(0.88f).scaleY(0.88f).setDuration(60).start()
-                      }
-                      MotionEvent.ACTION_MOVE -> {
-                          val dx = (e.rawX - downX).toInt()
-                          val dy = (e.rawY - downY).toInt()
-                          if (kotlin.math.abs(dx) > dp(8f) || kotlin.math.abs(dy) > dp(8f)) moved = true
-                          if (moved) {
-                              params.x = winX + dx
-                              params.y = winY + dy
-                              runCatching { wm.updateViewLayout(button, params) }
+                  root.setOnTouchListener { _, e ->
+                      when (e.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              downRawY = e.rawY
+                              userDy = 0f
+                              fire()
                           }
+                          MotionEvent.ACTION_MOVE -> {
+                              userDy = e.rawY - downRawY
+                          }
+                          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> stopFire()
                       }
-                      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                          stopRepeat()
-                          button.animate().scaleX(1f).scaleY(1f).setDuration(60).start()
-                          if (moved) Prefs.setPos(this, params.x, params.y)
+                      true
+                  }
+
+                  var hx = 0f
+                  var hy = 0f
+                  var px = 0
+                  var py = 0
+                  handle.setOnTouchListener { _, e ->
+                      when (e.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              hx = e.rawX; hy = e.rawY
+                              px = p.x; py = p.y
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              p.x = px + (e.rawX - hx).toInt()
+                              p.y = py + (e.rawY - hy).toInt()
+                              runCatching { wm.updateViewLayout(root, p) }
+                          }
+                          MotionEvent.ACTION_UP -> Prefs.setPad(this, p.x, p.y)
                       }
+                      true
                   }
-                  return true
+
+                  wm.addView(root, p)
+                  pad = root
+                  padParams = p
               }
 
-              private fun shot() {
-                  val x = params.x + params.width / 2f
-                  val y = params.y + params.height / 2f
-                  passThrough(true)
-                  MacroService.instance?.fireAndLift(x, y)
-                  handler.postDelayed({ if (repeater == null) passThrough(false) },
-                      MacroService.durationMs + 40)
+              fun hidePad() {
+                  Prefs.setEnabled(this, false)
+                  stopFire()
+                  pad?.let { runCatching { wm.removeView(it) } }
+                  pad = null
+                  padParams = null
               }
 
-              private fun startRepeat() {
-                  val r = object : Runnable {
-                      override fun run() {
-                          MacroService.instance?.fireAndLift(
-                              params.x + params.width / 2f,
-                              params.y + params.height / 2f
-                          )
-                          handler.postDelayed(this, Prefs.interval(this@OverlayService).toLong())
+              private fun fire() {
+                  if (Prefs.calibrated(this)) {
+                      startFire(Prefs.fireX(this).toFloat(), Prefs.fireY(this).toFloat())
+                  } else {
+                      val p = padParams ?: return
+                      startFire(p.x + p.width / 2f, p.y + p.height / 2f)
+                  }
+              }
+
+              // ---------- calibracao ----------
+
+              fun startCalibration() {
+                  if (calib != null) return
+                  val fl = FrameLayout(this)
+                  fl.setBackgroundColor(Color.argb(95, 0, 0, 0))
+
+                  val hint = TextView(this).apply {
+                      text = "Toque no CENTRO do seu botao de tiro"
+                      textSize = 18f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.WHITE)
+                      setBackgroundColor(Color.argb(210, 0, 0, 0))
+                      setPadding(dp(24f), dp(22f), dp(24f), dp(22f))
+                  }
+                  fl.addView(hint, FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.MATCH_PARENT,
+                      FrameLayout.LayoutParams.WRAP_CONTENT,
+                      Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+
+                  fl.setOnTouchListener { _, e ->
+                      if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+                          val x = e.rawX.toInt()
+                          val y = e.rawY.toInt()
+                          Prefs.setFire(this, x, y)
+                          positionPadAbove(x, y)
+                          endCalibration()
+                          MainActivity.current?.refresh()
                       }
+                      true
                   }
-                  repeater = r
-                  handler.postDelayed(r, MacroService.durationMs + Prefs.interval(this).toLong())
+
+                  val p = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                      PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.TOP or Gravity.START }
+
+                  wm.addView(fl, p)
+                  calib = fl
               }
 
-              private fun stopRepeat() {
-                  repeater?.let { handler.removeCallbacks(it) }
-                  repeater = null
-                  handler.postDelayed({ passThrough(false) }, MacroService.durationMs + 40)
+              private fun positionPadAbove(fx: Int, fy: Int) {
+                  val size = dp(Prefs.sizeDp(this).toFloat())
+                  val x = (fx - size / 2).coerceAtLeast(0)
+                  val y = (fy - size - dp(28f)).coerceAtLeast(0)
+                  Prefs.setPad(this, x, y)
+                  val p = padParams ?: return
+                  val v = pad ?: return
+                  p.x = x
+                  p.y = y
+                  runCatching { wm.updateViewLayout(v, p) }
               }
 
-              private fun passThrough(on: Boolean) {
-                  val f = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                  val has = (params.flags and f) != 0
-                  if (on && !has) {
-                      params.flags = params.flags or f
-                      runCatching { wm.updateViewLayout(button, params) }
-                  } else if (!on && has) {
-                      params.flags = params.flags and f.inv()
-                      runCatching { wm.updateViewLayout(button, params) }
-                  }
+              private fun endCalibration() {
+                  calib?.let { runCatching { wm.removeView(it) } }
+                  calib = null
               }
 
-              private fun notification() {
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                      val ch = NotificationChannel(CH_ID, "AimLift", NotificationManager.IMPORTANCE_MIN)
-                      (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-                          .createNotificationChannel(ch)
+              // ---------- desenho ----------
+
+              private class PadRing(ctx: MacroService) : View(ctx) {
+                  private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      color = Color.argb(26, 255, 255, 255)
                   }
-                  val pi = PendingIntent.getActivity(
-                      this, 0, Intent(this, MainActivity::class.java),
-                      PendingIntent.FLAG_IMMUTABLE
-                  )
-                  val n = Notification.Builder(this, CH_ID)
-                      .setContentTitle("AimLift ativo")
-                      .setContentText("Botao flutuante na tela")
-                      .setSmallIcon(android.R.drawable.ic_menu_compass)
-                      .setContentIntent(pi)
-                      .setOngoing(true)
-                      .build()
-                  startForeground(1, n)
+                  private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      style = Paint.Style.STROKE
+                      strokeWidth = ctx.resources.displayMetrics.density * 2f
+                      color = Color.argb(200, 76, 217, 100)
+                  }
+                  private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      color = Color.argb(170, 255, 255, 255)
+                  }
+
+                  override fun onDraw(c: Canvas) {
+                      val r = min(width, height) / 2f - line.strokeWidth
+                      c.drawCircle(width / 2f, height / 2f, r, fill)
+                      c.drawCircle(width / 2f, height / 2f, r, line)
+                      c.drawCircle(width / 2f, height / 2f, line.strokeWidth * 1.4f, dot)
+                  }
               }
           }
           EOF
@@ -410,10 +514,8 @@ jobs:
           import android.content.Intent
           import android.graphics.Color
           import android.net.Uri
-          import android.os.Build
           import android.os.Bundle
           import android.provider.Settings
-          import android.widget.CheckBox
           import android.widget.LinearLayout
           import android.widget.ScrollView
           import android.widget.SeekBar
@@ -422,38 +524,39 @@ jobs:
 
           class MainActivity : Activity() {
 
+              companion object {
+                  @Volatile var current: MainActivity? = null
+              }
+
               private lateinit var status: TextView
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-
-                  if (Build.VERSION.SDK_INT >= 33) {
-                      requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
-                  }
+                  current = this
 
                   val col = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      setBackgroundColor(0xFF0F0F13.toInt())
-                      setPadding(56, 110, 56, 110)
+                      setBackgroundColor(Color.rgb(15, 15, 19))
+                      setPadding(56, 100, 56, 120)
                   }
 
                   col.addView(TextView(this).apply {
-                      text = "AimLift"
+                      text = "AimLift 2"
                       textSize = 30f
                       setTextColor(Color.WHITE)
                   })
 
                   col.addView(TextView(this).apply {
-                      text = "Botao flutuante que puxa a mira para cima no Free Fire."
+                      text = "Encosta no pad e a mira sobe sozinha com o tiro preso. Arraste no pad para corrigir a mira."
                       textSize = 14f
-                      setTextColor(0xFF9A9AA5.toInt())
-                      setPadding(0, 14, 0, 26)
+                      setTextColor(Color.rgb(154, 154, 165))
+                      setPadding(0, 14, 0, 24)
                   })
 
                   status = TextView(this).apply {
                       textSize = 13f
-                      setTextColor(0xFFFFB020.toInt())
-                      setPadding(0, 0, 0, 26)
+                      setTextColor(Color.rgb(255, 176, 32))
+                      setPadding(0, 0, 0, 22)
                   }
                   col.addView(status)
 
@@ -467,33 +570,48 @@ jobs:
                       startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                   })
 
-                  col.addView(slider("Altura do puxao", 20, 220, Prefs.lift(this)) {
+                  col.addView(action("3. CALIBRAR botao de tiro") {
+                      val s = MacroService.instance
+                      if (s == null) {
+                          Toast.makeText(this, "Ative a acessibilidade primeiro", Toast.LENGTH_LONG).show()
+                      } else {
+                          Toast.makeText(this, "Abra o jogo e toque no centro do disparar", Toast.LENGTH_LONG).show()
+                          s.startCalibration()
+                      }
+                  })
+
+                  col.addView(title("Arma"))
+                  val prof = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  for (i in 0..2) {
+                      prof.addView(action(profName(i)) { selectProfile(i) })
+                  }
+                  col.addView(prof)
+
+                  col.addView(slider("Altura do puxao", 5, 200, Prefs.liftDp(this)) {
                       Prefs.setLift(this, it)
-                      MacroService.liftPx = it.toFloat()
                   })
-                  col.addView(slider("Duracao do puxao (ms)", 40, 250, Prefs.duration(this)) {
-                      Prefs.setDuration(this, it)
-                      MacroService.durationMs = it.toLong()
+                  col.addView(slider("Tempo para subir (ms)", 80, 600, Prefs.riseMs(this)) {
+                      Prefs.setRise(this, it)
                   })
-                  col.addView(slider("Tamanho do botao", 48, 140, Prefs.size(this)) {
+                  col.addView(slider("Ganho do arrasto (%)", 40, 200, (Prefs.gain(this) * 100).toInt()) {
+                      Prefs.setGain(this, it)
+                  })
+                  col.addView(slider("Tamanho do pad", 70, 180, Prefs.sizeDp(this)) {
                       Prefs.setSize(this, it)
-                      if (OverlayService.isRunning) restart()
-                  })
-                  col.addView(slider("Intervalo do tiro continuo", 80, 400, Prefs.interval(this)) {
-                      Prefs.setInterval(this, it)
+                      if (MacroService.instance?.let { Prefs.enabled(this) } == true) restartPad()
                   })
 
-                  col.addView(CheckBox(this).apply {
-                      text = "Tiro continuo enquanto segura"
-                      setTextColor(Color.WHITE)
-                      isChecked = Prefs.hold(this@MainActivity)
-                      setOnCheckedChangeListener { _, v -> Prefs.setHold(this@MainActivity, v) }
-                  })
-
-                  col.addView(action("INICIAR BOTAO FLUTUANTE") { start() })
+                  col.addView(action("INICIAR PAD") { start() })
                   col.addView(action("PARAR") {
-                      stopService(Intent(this, OverlayService::class.java))
-                      Toast.makeText(this, "Parado", Toast.LENGTH_SHORT).show()
+                      MacroService.instance?.hidePad()
+                      refresh()
+                  })
+
+                  col.addView(TextView(this).apply {
+                      text = "Ajuste a altura no treinamento ate a mira parar no pesco\u00e7o. Se passar da cabeca, diminua. Se ficar no peito, aumente."
+                      textSize = 13f
+                      setTextColor(Color.rgb(130, 130, 140))
+                      setPadding(0, 30, 0, 0)
                   })
 
                   setContentView(ScrollView(this).apply { addView(col) })
@@ -501,17 +619,28 @@ jobs:
 
               override fun onResume() {
                   super.onResume()
-                  MacroService.liftPx = Prefs.lift(this).toFloat()
-                  MacroService.durationMs = Prefs.duration(this).toLong()
+                  refresh()
+              }
 
+              override fun onDestroy() {
+                  if (current === this) current = null
+                  super.onDestroy()
+              }
+
+              fun refresh() {
                   val over = Settings.canDrawOverlays(this)
                   val acc = MacroService.instance != null
+                  val cal = Prefs.calibrated(this)
                   status.text = buildString {
                       append(if (over) "OK sobreposicao" else "FALTA sobreposicao")
-                      append("   ")
+                      append("  |  ")
                       append(if (acc) "OK acessibilidade" else "FALTA acessibilidade")
+                      append("  |  ")
+                      append(if (cal) "OK calibrado" else "FALTA calibrar")
                   }
-                  status.setTextColor(if (over && acc) 0xFF4CD964.toInt() else 0xFFFFB020.toInt())
+                  status.setTextColor(
+                      if (over && acc && cal) Color.rgb(76, 217, 100) else Color.rgb(255, 176, 32)
+                  )
               }
 
               private fun start() {
@@ -519,19 +648,43 @@ jobs:
                       Toast.makeText(this, "Autorize a sobreposicao primeiro", Toast.LENGTH_LONG).show()
                       return
                   }
-                  if (MacroService.instance == null) {
+                  val s = MacroService.instance
+                  if (s == null) {
                       Toast.makeText(this, "Ative a acessibilidade primeiro", Toast.LENGTH_LONG).show()
                       return
                   }
-                  startForegroundService(Intent(this, OverlayService::class.java))
-                  Toast.makeText(this, "Botao ativo - arraste para cima do botao de tiro", Toast.LENGTH_LONG).show()
+                  if (!Prefs.calibrated(this)) {
+                      Toast.makeText(this, "Calibre o botao de tiro primeiro", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  s.showPad()
+                  Toast.makeText(this, "Pad ativo - arraste a alca para mover", Toast.LENGTH_LONG).show()
+                  refresh()
               }
 
-              private fun restart() {
-                  stopService(Intent(this, OverlayService::class.java))
-                  android.os.Handler(mainLooper).postDelayed({
-                      startForegroundService(Intent(this, OverlayService::class.java))
-                  }, 400)
+              private fun restartPad() {
+                  val s = MacroService.instance ?: return
+                  s.hidePad()
+                  android.os.Handler(mainLooper).postDelayed({ s.showPad() }, 350)
+              }
+
+              private fun selectProfile(i: Int) {
+                  Prefs.setProfile(this, i)
+                  Toast.makeText(this, "Perfil: " + profName(i), Toast.LENGTH_SHORT).show()
+                  recreate()
+              }
+
+              private fun profName(i: Int) = when (i) {
+                  0 -> "Rapida"
+                  2 -> "Pesada"
+                  else -> "Media"
+              }
+
+              private fun title(t: String): TextView = TextView(this).apply {
+                  text = t
+                  textSize = 15f
+                  setTextColor(Color.rgb(180, 180, 190))
+                  setPadding(0, 30, 0, 8)
               }
 
               private fun action(label: String, onClick: () -> Unit): TextView =
@@ -539,7 +692,7 @@ jobs:
                       text = label
                       textSize = 16f
                       setTextColor(Color.WHITE)
-                      setPadding(0, 34, 0, 34)
+                      setPadding(0, 30, 0, 30)
                       setOnClickListener { onClick() }
                   }
 
@@ -548,12 +701,13 @@ jobs:
                   val tv = TextView(this).apply {
                       text = label + ": " + value
                       textSize = 14f
-                      setTextColor(0xFFB0B0BA.toInt())
+                      setTextColor(Color.rgb(176, 176, 186))
+                      setPadding(0, 18, 0, 0)
                   }
                   box.addView(tv)
                   box.addView(SeekBar(this).apply {
                       this.max = max - min
-                      progress = value - min
+                      progress = (value - min).coerceIn(0, max - min)
                       setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                           override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
                               val v = p + min
