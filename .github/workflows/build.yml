@@ -73,8 +73,8 @@ jobs:
                   applicationId = "com.venice.aimlift"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 5
-                  versionName = "4.0"
+                  versionCode = 6
+                  versionName = "5.0"
               }
               buildTypes { release { isMinifyEnabled = false } }
               compileOptions {
@@ -118,7 +118,7 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
               <string name="app_name">AimLift</string>
-              <string name="acc_desc">Pad invisivel sobre o botao de tiro que segura o disparo e sobe a mira.</string>
+              <string name="acc_desc">Circulo sobre o botao de tiro que segura o disparo e sobe a mira.</string>
           </resources>
           EOF
 
@@ -141,36 +141,28 @@ jobs:
           object Prefs {
               private fun sp(c: Context) = c.getSharedPreferences("aimlift", Context.MODE_PRIVATE)
 
-              fun padX(c: Context) = sp(c).getInt("padX", 240)
-              fun padY(c: Context) = sp(c).getInt("padY", 1500)
+              fun padX(c: Context) = sp(c).getInt("padX", 700)
+              fun padY(c: Context) = sp(c).getInt("padY", 1600)
               fun setPad(c: Context, x: Int, y: Int) =
                   sp(c).edit().putInt("padX", x).putInt("padY", y).apply()
 
-              fun sizeDp(c: Context) = sp(c).getInt("size", 56)
+              fun sizeDp(c: Context) = sp(c).getInt("size", 64)
               fun setSize(c: Context, v: Int) = sp(c).edit().putInt("size", v).apply()
 
-              fun profile(c: Context) = sp(c).getInt("profile", 1)
-              fun setProfile(c: Context, v: Int) = sp(c).edit().putInt("profile", v).apply()
+              fun speedDp(c: Context) = sp(c).getInt("speed", 200)
+              fun setSpeed(c: Context, v: Int) = sp(c).edit().putInt("speed", v).apply()
 
-              fun mode(c: Context) = sp(c).getInt("mode", 1)
-              fun setMode(c: Context, v: Int) = sp(c).edit().putInt("mode", v).apply()
+              fun liftDp(c: Context) = sp(c).getInt("lift", 60)
+              fun setLift(c: Context, v: Int) = sp(c).edit().putInt("lift", v).apply()
 
-              fun speedDp(c: Context) = sp(c).getInt("speed_" + profile(c), defaultSpeed(profile(c)))
-              fun setSpeed(c: Context, v: Int) = sp(c).edit().putInt("speed_" + profile(c), v).apply()
-
-              fun liftDp(c: Context) = sp(c).getInt("lift_" + profile(c), defaultLift(profile(c)))
-              fun setLift(c: Context, v: Int) = sp(c).edit().putInt("lift_" + profile(c), v).apply()
+              fun endless(c: Context) = sp(c).getBoolean("endless", true)
+              fun setEndless(c: Context, v: Boolean) = sp(c).edit().putBoolean("endless", v).apply()
 
               fun gain(c: Context) = sp(c).getInt("gain", 100) / 100f
               fun setGain(c: Context, v: Int) = sp(c).edit().putInt("gain", v).apply()
 
-              fun offX(c: Context) = sp(c).getInt("offX", 0)
-              fun offY(c: Context) = sp(c).getInt("offY", 0)
-              fun setOff(c: Context, x: Int, y: Int) =
-                  sp(c).edit().putInt("offX", x).putInt("offY", y).apply()
-
-              fun ring(c: Context) = sp(c).getBoolean("ring", true)
-              fun setRing(c: Context, v: Boolean) = sp(c).edit().putBoolean("ring", v).apply()
+              fun invisible(c: Context) = sp(c).getBoolean("invisible", false)
+              fun setInvisible(c: Context, v: Boolean) = sp(c).edit().putBoolean("invisible", v).apply()
 
               fun fireX(c: Context) = sp(c).getInt("fireX", -1)
               fun fireY(c: Context) = sp(c).getInt("fireY", -1)
@@ -180,9 +172,6 @@ jobs:
 
               fun enabled(c: Context) = sp(c).getBoolean("enabled", false)
               fun setEnabled(c: Context, v: Boolean) = sp(c).edit().putBoolean("enabled", v).apply()
-
-              fun defaultSpeed(p: Int) = when (p) { 0 -> 320; 2 -> 120; else -> 200 }
-              fun defaultLift(p: Int) = when (p) { 0 -> 90; 2 -> 30; else -> 55 }
           }
           EOF
 
@@ -205,7 +194,6 @@ jobs:
           import android.view.WindowManager
           import android.view.accessibility.AccessibilityEvent
           import android.widget.FrameLayout
-          import android.widget.TextView
           import kotlin.math.abs
           import kotlin.math.min
 
@@ -225,9 +213,7 @@ jobs:
 
               private var pad: FrameLayout? = null
               private var padParams: WindowManager.LayoutParams? = null
-              private var dot: View? = null
-              private var dotParams: WindowManager.LayoutParams? = null
-              private var counter: TextView? = null
+              private var ring: PadRing? = null
               private var calib: View? = null
 
               private var active: GestureDescription.StrokeDescription? = null
@@ -235,7 +221,6 @@ jobs:
               private var hasTarget = false
               private var ending = false
               private var fails = 0
-              private var shots = 0
 
               private var cx = 0f
               private var cy = 0f
@@ -269,9 +254,7 @@ jobs:
                   h.removeCallbacksAndMessages(null)
                   endCalibration()
                   runCatching { pad?.let { wm.removeView(it) } }
-                  runCatching { dot?.let { wm.removeView(it) } }
                   pad = null
-                  dot = null
                   super.onDestroy()
               }
 
@@ -315,8 +298,6 @@ jobs:
 
                   if (ok) {
                       fails = 0
-                      shots++
-                      counter?.text = shots.toString()
                       if (active != null) arm()
                   } else {
                       inFlight = false
@@ -339,7 +320,6 @@ jobs:
                   hasTarget = false
                   ending = false
                   fails = 0
-                  shots = 0
                   running = true
                   fireX = x
                   fireY = y
@@ -349,11 +329,9 @@ jobs:
                   tx = x
                   ty = y
                   speedPx = Prefs.speedDp(this) * resources.displayMetrics.density
-                  capDy = if (Prefs.mode(this) == 0)
-                      Prefs.liftDp(this) * resources.displayMetrics.density
-                  else Float.MAX_VALUE
+                  capDy = if (Prefs.endless(this)) Float.MAX_VALUE
+                  else Prefs.liftDp(this) * resources.displayMetrics.density
                   gain = Prefs.gain(this)
-                  counter?.text = "0"
 
                   val p = Path().apply { moveTo(x, y); lineTo(x, y - 1f) }
                   val first = GestureDescription.StrokeDescription(p, 0L, FIRST_MS, true)
@@ -362,11 +340,8 @@ jobs:
                   val ok = dispatchGesture(
                       GestureDescription.Builder().addStroke(first).build(), cb, null
                   )
-                  if (ok) {
-                      shots = 1
-                      counter?.text = "1"
-                      arm()
-                  } else {
+                  if (ok) arm()
+                  else {
                       inFlight = false
                       fails = 1
                       h.postDelayed(watchdog, RETRY_MS)
@@ -411,7 +386,7 @@ jobs:
                   drain()
               }
 
-              // ---------- pad ----------
+              // ---------- circulo ----------
 
               fun showPad() {
                   if (pad != null) return
@@ -419,17 +394,10 @@ jobs:
 
                   val size = dp(Prefs.sizeDp(this).toFloat())
                   val root = FrameLayout(this)
-                  root.alpha = if (Prefs.ring(this)) 1f else 0f
+                  root.alpha = if (Prefs.invisible(this)) 0f else 1f
 
-                  root.addView(PadRing(this), FrameLayout.LayoutParams(size, size))
-
-                  counter = TextView(this).apply {
-                      text = "0"
-                      textSize = 10f
-                      gravity = Gravity.CENTER
-                      setTextColor(Color.argb(190, 255, 255, 255))
-                  }
-                  root.addView(counter, FrameLayout.LayoutParams(size, size))
+                  val r = PadRing(this)
+                  root.addView(r, FrameLayout.LayoutParams(size, size))
 
                   val p = WindowManager.LayoutParams(
                       size, size,
@@ -449,13 +417,17 @@ jobs:
                           MotionEvent.ACTION_DOWN -> {
                               downRawY = e.rawY
                               userDy = 0f
+                              r.hot(true)
                               fire()
                           }
                           MotionEvent.ACTION_MOVE -> {
                               userDy = e.rawY - downRawY
                               if (running) applyTarget()
                           }
-                          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> stopFire()
+                          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                              r.hot(false)
+                              stopFire()
+                          }
                       }
                       true
                   }
@@ -463,75 +435,37 @@ jobs:
                   wm.addView(root, p)
                   pad = root
                   padParams = p
-                  if (Prefs.ring(this)) showDot()
+                  ring = r
+                  placePad()
               }
 
               fun hidePad() {
                   Prefs.setEnabled(this, false)
                   stopFire()
-                  hideDot()
                   pad?.let { runCatching { wm.removeView(it) } }
                   pad = null
                   padParams = null
-                  counter = null
+                  ring = null
+              }
+
+              fun placePad() {
+                  val p = padParams ?: return
+                  val v = pad ?: return
+                  val size = p.width
+                  val m = resources.displayMetrics
+                  val fx = if (Prefs.calibrated(this)) Prefs.fireX(this)
+                  else m.widthPixels - size * 2
+                  val fy = if (Prefs.calibrated(this)) Prefs.fireY(this)
+                  else m.heightPixels - size * 2
+                  p.x = (fx - size - dp(8f)).coerceAtLeast(0)
+                  p.y = (fy - size / 2).coerceAtLeast(0)
+                  runCatching { wm.updateViewLayout(v, p) }
+                  Prefs.setPad(this, p.x, p.y)
               }
 
               private fun fire() {
                   if (!Prefs.calibrated(this)) return
-                  startFire(
-                      (Prefs.fireX(this) + Prefs.offX(this)).toFloat(),
-                      (Prefs.fireY(this) + Prefs.offY(this)).toFloat()
-                  )
-              }
-
-              // ---------- ponto de tiro ----------
-
-              private fun showDot() {
-                  if (dot != null) return
-                  if (!Prefs.calibrated(this)) return
-                  val s = dp(20f)
-                  val v = DotView(this)
-                  val p = WindowManager.LayoutParams(
-                      s, s,
-                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                          WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                      PixelFormat.TRANSLUCENT
-                  ).apply { gravity = Gravity.TOP or Gravity.START }
-                  placeDot(p)
-                  runCatching { wm.addView(v, p) }
-                  dot = v
-                  dotParams = p
-              }
-
-              private fun placeDot(p: WindowManager.LayoutParams) {
-                  p.x = Prefs.fireX(this) + Prefs.offX(this) - dp(10f)
-                  p.y = Prefs.fireY(this) + Prefs.offY(this) - dp(10f)
-              }
-
-              private fun hideDot() {
-                  dot?.let { runCatching { wm.removeView(it) } }
-                  dot = null
-                  dotParams = null
-              }
-
-              fun nudge(dx: Int, dy: Int) {
-                  Prefs.setOff(this, Prefs.offX(this) + dx, Prefs.offY(this) + dy)
-                  val p = dotParams ?: return
-                  val v = dot ?: return
-                  placeDot(p)
-                  runCatching { wm.updateViewLayout(v, p) }
-              }
-
-              fun setRing(on: Boolean) {
-                  Prefs.setRing(this, on)
-                  val wasOn = Prefs.enabled(this)
-                  if (wasOn) {
-                      hidePad()
-                      h.postDelayed({ showPad() }, 300)
-                  }
+                  startFire(Prefs.fireX(this).toFloat(), Prefs.fireY(this).toFloat())
               }
 
               // ---------- calibracao ----------
@@ -556,16 +490,9 @@ jobs:
 
                   fl.setOnTouchListener { _, e ->
                       if (e.actionMasked == MotionEvent.ACTION_DOWN) {
-                          val x = e.rawX.toInt()
-                          val y = e.rawY.toInt()
-                          Prefs.setFire(this, x, y)
-                          val size = dp(Prefs.sizeDp(this).toFloat())
-                          Prefs.setOff(this, -(size / 2 + dp(16f)), 0)
-                          Prefs.setPad(this, x - size / 2, y - size / 2)
-                          centerPad(x, y)
+                          Prefs.setFire(this, e.rawX.toInt(), e.rawY.toInt())
                           endCalibration()
-                          hideDot()
-                          if (Prefs.ring(this)) showDot()
+                          placePad()
                           MainActivity.current?.refresh()
                       }
                       true
@@ -585,17 +512,6 @@ jobs:
                   calib = fl
               }
 
-              private fun centerPad(fx: Int, fy: Int) {
-                  val size = dp(Prefs.sizeDp(this).toFloat())
-                  val x = (fx - size / 2).coerceAtLeast(0)
-                  val y = (fy - size / 2).coerceAtLeast(0)
-                  val p = padParams ?: return
-                  val v = pad ?: return
-                  p.x = x
-                  p.y = y
-                  runCatching { wm.updateViewLayout(v, p) }
-              }
-
               private fun endCalibration() {
                   calib?.let { runCatching { wm.removeView(it) } }
                   calib = null
@@ -604,40 +520,22 @@ jobs:
               // ---------- desenho ----------
 
               private class PadRing(ctx: MacroService) : View(ctx) {
-                  private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                      color = Color.argb(20, 255, 255, 255)
-                  }
+                  private var on = false
                   private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                       style = Paint.Style.STROKE
-                      strokeWidth = ctx.resources.displayMetrics.density * 1.5f
-                      color = Color.argb(150, 76, 217, 100)
+                      strokeWidth = ctx.resources.displayMetrics.density * 2f
+                  }
+
+                  fun hot(v: Boolean) {
+                      on = v
+                      invalidate()
                   }
 
                   override fun onDraw(c: Canvas) {
+                      line.color = if (on) Color.argb(255, 76, 217, 100)
+                      else Color.argb(170, 255, 255, 255)
                       val r = min(width, height) / 2f - line.strokeWidth
-                      c.drawCircle(width / 2f, height / 2f, r, fill)
                       c.drawCircle(width / 2f, height / 2f, r, line)
-                  }
-              }
-
-              private class DotView(ctx: MacroService) : View(ctx) {
-                  private val a = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                      style = Paint.Style.STROKE
-                      strokeWidth = ctx.resources.displayMetrics.density * 3.2f
-                      color = Color.argb(230, 0, 0, 0)
-                  }
-                  private val b = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                      style = Paint.Style.STROKE
-                      strokeWidth = ctx.resources.displayMetrics.density * 1.6f
-                      color = Color.argb(255, 255, 59, 48)
-                  }
-
-                  override fun onDraw(c: Canvas) {
-                      val m = width / 2f
-                      for (p in listOf(a, b)) {
-                          c.drawLine(m, 0f, m, height.toFloat(), p)
-                          c.drawLine(0f, m, width.toFloat(), m, p)
-                      }
                   }
               }
           }
@@ -678,13 +576,13 @@ jobs:
                   }
 
                   col.addView(TextView(this).apply {
-                      text = "AimLift 4"
+                      text = "AimLift"
                       textSize = 30f
                       setTextColor(Color.WHITE)
                   })
 
                   col.addView(TextView(this).apply {
-                      text = "O pad fica invisivel em cima do disparar. Encostou: atira e a mira sobe. Arrasta: mira normal."
+                      text = "Encosta no circulo: atira e a mira sobe. Arrasta no circulo: mira normal."
                       textSize = 14f
                       setTextColor(Color.rgb(154, 154, 165))
                       setPadding(0, 14, 0, 24)
@@ -707,7 +605,7 @@ jobs:
                       startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                   })
 
-                  col.addView(action("3. CALIBRAR botao de tiro") {
+                  col.addView(action("3. COLOCAR O CIRCULO NO DISPARAR") {
                       val s = MacroService.instance
                       if (s == null) {
                           Toast.makeText(this, "Ative a acessibilidade primeiro", Toast.LENGTH_LONG).show()
@@ -717,62 +615,35 @@ jobs:
                       }
                   })
 
-                  col.addView(title("Ajuste do ponto do tiro"))
-                  col.addView(TextView(this).apply {
-                      text = "Se o tiro nao sair, use as setas ate a cruz vermelha ficar no meio do botao."
-                      textSize = 13f
-                      setTextColor(Color.rgb(130, 130, 140))
-                      setPadding(0, 0, 0, 10)
-                  })
-
-                  val rowA = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  rowA.addView(action("\u2190") { MacroService.instance?.nudge(-8, 0) })
-                  rowA.addView(action("\u2191") { MacroService.instance?.nudge(0, -8) })
-                  rowA.addView(action("\u2193") { MacroService.instance?.nudge(0, 8) })
-                  rowA.addView(action("\u2192") { MacroService.instance?.nudge(8, 0) })
-                  col.addView(rowA)
-
-                  col.addView(CheckBox(this).apply {
-                      text = "Mostrar anel e cruz (so pra ajustar)"
-                      setTextColor(Color.WHITE)
-                      isChecked = Prefs.ring(this@MainActivity)
-                      setOnCheckedChangeListener { _, v -> MacroService.instance?.setRing(v) }
-                  })
-
-                  col.addView(title("Subida"))
-                  val rowM = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  rowM.addView(action("Continua") {
-                      Prefs.setMode(this, 1)
-                      Toast.makeText(this, "Sobe sem parar", Toast.LENGTH_SHORT).show()
-                      recreate()
-                  })
-                  rowM.addView(action("Altura fixa") {
-                      Prefs.setMode(this, 0)
-                      Toast.makeText(this, "Sobe e para", Toast.LENGTH_SHORT).show()
-                      recreate()
-                  })
-                  col.addView(rowM)
-
                   col.addView(slider("Velocidade da subida", 20, 700, Prefs.speedDp(this)) {
                       Prefs.setSpeed(this, it)
                   })
                   col.addView(slider("Altura fixa", 5, 220, Prefs.liftDp(this)) {
                       Prefs.setLift(this, it)
                   })
-
-                  col.addView(title("Arma"))
-                  val prof = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  for (i in 0..2) {
-                      prof.addView(action(profName(i)) { selectProfile(i) })
-                  }
-                  col.addView(prof)
-
                   col.addView(slider("Ganho do arrasto (%)", 40, 200, (Prefs.gain(this) * 100).toInt()) {
                       Prefs.setGain(this, it)
                   })
-                  col.addView(slider("Tamanho do pad", 40, 120, Prefs.sizeDp(this)) {
+                  col.addView(slider("Tamanho do circulo", 40, 120, Prefs.sizeDp(this)) {
                       Prefs.setSize(this, it)
                       if (Prefs.enabled(this)) restartPad()
+                  })
+
+                  col.addView(CheckBox(this).apply {
+                      text = "Subir sem parar enquanto segura"
+                      setTextColor(Color.WHITE)
+                      isChecked = Prefs.endless(this@MainActivity)
+                      setOnCheckedChangeListener { _, v -> Prefs.setEndless(this@MainActivity, v) }
+                  })
+
+                  col.addView(CheckBox(this).apply {
+                      text = "Circulo invisivel"
+                      setTextColor(Color.WHITE)
+                      isChecked = Prefs.invisible(this@MainActivity)
+                      setOnCheckedChangeListener { _, v ->
+                          Prefs.setInvisible(this@MainActivity, v)
+                          if (Prefs.enabled(this@MainActivity)) restartPad()
+                      }
                   })
 
                   col.addView(action("INICIAR") { start() })
@@ -803,7 +674,7 @@ jobs:
                       append("  |  ")
                       append(if (acc) "OK acessibilidade" else "FALTA acessibilidade")
                       append("  |  ")
-                      append(if (cal) "OK calibrado" else "FALTA calibrar")
+                      append(if (cal) "OK colocado" else "FALTA colocar")
                   }
                   status.setTextColor(
                       if (over && acc && cal) Color.rgb(76, 217, 100) else Color.rgb(255, 176, 32)
@@ -821,11 +692,11 @@ jobs:
                       return
                   }
                   if (!Prefs.calibrated(this)) {
-                      Toast.makeText(this, "Calibre o botao de tiro primeiro", Toast.LENGTH_LONG).show()
+                      Toast.makeText(this, "Coloque o circulo no disparar primeiro", Toast.LENGTH_LONG).show()
                       return
                   }
                   s.showPad()
-                  Toast.makeText(this, "Ativo. Abra o jogo e jogue normal.", Toast.LENGTH_LONG).show()
+                  Toast.makeText(this, "Ativo", Toast.LENGTH_SHORT).show()
                   refresh()
               }
 
@@ -833,25 +704,6 @@ jobs:
                   val s = MacroService.instance ?: return
                   s.hidePad()
                   android.os.Handler(mainLooper).postDelayed({ s.showPad() }, 350)
-              }
-
-              private fun selectProfile(i: Int) {
-                  Prefs.setProfile(this, i)
-                  Toast.makeText(this, "Perfil: " + profName(i), Toast.LENGTH_SHORT).show()
-                  recreate()
-              }
-
-              private fun profName(i: Int) = when (i) {
-                  0 -> "Rapida"
-                  2 -> "Pesada"
-                  else -> "Media"
-              }
-
-              private fun title(t: String): TextView = TextView(this).apply {
-                  text = t
-                  textSize = 15f
-                  setTextColor(Color.rgb(180, 180, 190))
-                  setPadding(0, 30, 0, 8)
               }
 
               private fun action(label: String, onClick: () -> Unit): TextView =
